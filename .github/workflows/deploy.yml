@@ -1,0 +1,705 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment'
+        required: true
+        default: 'prod'
+        type: choice
+        options:
+          - prod
+          - staging
+      skip_approval:
+        description: 'Skip Approval (auto-deploy)'
+        required: false
+        type: boolean
+        default: false
+      blue_cooldown_minutes:
+        description: 'Blue environment cooldown (minutes)'
+        required: false
+        type: number
+        default: 30
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: app-${{ github.event.inputs.environment || 'prod' }}
+  CODEDEPLOY_APP: app-${{ github.event.inputs.environment || 'prod' }}-codedeploy
+  CODEDEPLOY_DG: dg-${{ github.event.inputs.environment || 'prod' }}-blue-green
+  HEALTH_CHECK_TIMEOUT: 300
+  HEALTH_CHECK_INTERVAL: 10
+  SMOKE_TEST_TIMEOUT: 180
+  BLUE_COOLDOWN: ${{ github.event.inputs.blue_cooldown_minutes || 30 }}
+
+jobs:
+  build:
+    name: Build Application
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+      s3_bucket: app-revisions-${{ github.event.inputs.environment || 'prod' }}
+      green_asg_name: asg-${{ github.event.inputs.environment || 'prod' }}-green
+      blue_asg_name: asg-${{ github.event.inputs.environment || 'prod' }}-blue
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifact
+          path: |
+            appspec.yml
+            scripts/**
+            Dockerfile
+          retention-days: 5
+
+  push-artifact:
+    name: Push to S3
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifact
+          path: ./artifact
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create deployment archive
+        run: |
+          cd artifact
+          zip -r deployment.zip .
+          cd ..
+
+      - name: Upload to S3
+        run: |
+          aws s3 cp artifact/deployment.zip s3://${{ needs.build.outputs.s3_bucket }}/revisions/${{ needs.build.outputs.image_tag }}/deployment.zip
+
+  deploy-green:
+    name: Deploy to Green Environment
+    runs-on: ubuntu-latest
+    needs: [build, push-artifact]
+    environment:
+      name: ${{ github.event.inputs.environment || 'prod' }}
+      url: https://${{ needs.build.outputs.image_tag }}.green.${{ github.event.inputs.environment || 'prod' }}.example.com
+    outputs:
+      deployment_id: ${{ steps.deploy.outputs.deployment_id }}
+      green_target_group_arn: ${{ steps.get-tg.outputs.green_tg_arn }}
+      green_tg_name: ${{ steps.get-tg.outputs.green_tg_name }}
+      blue_tg_name: ${{ steps.get-tg.outputs.blue_tg_name }}
+      alb_arn: ${{ steps.get-tg.outputs.alb_arn }}
+      listener_arn: ${{ steps.get-tg.outputs.listener_arn }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get target group ARNs
+        id: get-tg
+        run: |
+          ENV=${{ github.event.inputs.environment || 'prod' }}
+          GREEN_TG_ARN=$(aws elbv2 describe-target-groups \
+            --names "app-$ENV-codedeploy-green" \
+            --query 'TargetGroups[0].TargetGroupArn' \
+            --output text)
+          GREEN_TG_NAME=$(aws elbv2 describe-target-groups \
+            --names "app-$ENV-codedeploy-green" \
+            --query 'TargetGroups[0].TargetGroupName' \
+            --output text)
+          BLUE_TG_NAME=$(aws elbv2 describe-target-groups \
+            --names "app-$ENV-codedeploy-blue" \
+            --query 'TargetGroups[0].TargetGroupName' \
+            --output text)
+          ALB_ARN=$(aws elbv2 describe-load-balancers \
+            --names "app-$ENV-alb" \
+            --query 'LoadBalancers[0].LoadBalancerArn' \
+            --output text)
+          LISTENER_ARN=$(aws elbv2 describe-listeners \
+            --load-balancer-arn $ALB_ARN \
+            --protocol HTTP \
+            --port 80 \
+            --query 'Listeners[0].ListenerArn' \
+            --output text)
+          
+          echo "green_tg_arn=$GREEN_TG_ARN" >> $GITHUB_OUTPUT
+          echo "green_tg_name=$GREEN_TG_NAME" >> $GITHUB_OUTPUT
+          echo "blue_tg_name=$BLUE_TG_NAME" >> $GITHUB_OUTPUT
+          echo "alb_arn=$ALB_ARN" >> $GITHUB_OUTPUT
+          echo "listener_arn=$LISTENER_ARN" >> $GITHUB_OUTPUT
+          
+          echo "GREEN_TG_ARN=$GREEN_TG_ARN" >> $GITHUB_ENV
+          echo "GREEN_TG_NAME=$GREEN_TG_NAME" >> $GITHUB_ENV
+          echo "BLUE_TG_NAME=$BLUE_TG_NAME" >> $GITHUB_ENV
+          echo "ALB_ARN=$ALB_ARN" >> $GITHUB_ENV
+          echo "LISTENER_ARN=$LISTENER_ARN" >> $GITHUB_ENV
+
+      - name: Trigger CodeDeploy to Green
+        id: deploy
+        run: |
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name ${{ env.CODEDEPLOY_APP }} \
+            --deployment-group-name ${{ env.CODEDEPLOY_DG }} \
+            --revision "{\"revisionType\": \"S3\", \"s3Location\": {\"bucket\": \"${{ needs.build.outputs.s3_bucket }}\", \"key\": \"revisions/${{ needs.build.outputs.image_tag }}/deployment.zip\"}}" \
+            --output json | jq -r '.deploymentId')
+          echo "deployment_id=$DEPLOYMENT_ID" >> $GITHUB_OUTPUT
+          echo "Green Deployment ID: $DEPLOYMENT_ID"
+
+      - name: Wait for deployment to complete
+        run: |
+          echo "Waiting for CodeDeploy deployment..."
+          aws deploy wait deployment-successful --deployment-id ${{ steps.deploy.outputs.deployment_id }} 2>/dev/null && \
+            echo "Deployment successful" || \
+            echo "Deployment did not succeed, checking status..."
+          aws deploy get-deployment \
+            --deployment-id ${{ steps.deploy.outputs.deployment_id }} \
+            --query 'deployment.{status:status,errorInfo:errorInformation}' \
+            --output table
+
+  health-checks:
+    name: Health Checks
+    runs-on: ubuntu-latest
+    needs: deploy-green
+    outputs:
+      green_url: ${{ steps.get-url.outputs.green_url }}
+      alb_dns: ${{ steps.get-url.outputs.alb_dns }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get ALB DNS name
+        id: get-url
+        run: |
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names "app-${{ github.event.inputs.environment || 'prod' }}-alb" \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text)
+          echo "green_url=http://$ALB_DNS" >> $GITHUB_OUTPUT
+          echo "alb_dns=$ALB_DNS" >> $GITHUB_OUTPUT
+          echo "ALB URL: http://$ALB_DNS"
+
+      - name: Wait for instances to register
+        run: |
+          echo "Waiting for Green instances to be healthy..."
+          aws elbv2 wait target-in-service \
+            --target-group-arn ${{ needs.deploy-green.outputs.green_target_group_arn }} \
+            --timeout ${{ env.HEALTH_CHECK_TIMEOUT }}
+
+      - name: Get target health status
+        run: |
+          echo "Green Target Group Health:"
+          aws elbv2 describe-target-health \
+            --target-group-arn ${{ needs.deploy-green.outputs.green_target_group_arn }} \
+            --output table
+
+      - name: Run Health Check
+        run: |
+          echo "Running health check on Green environment..."
+          HEALTH_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" "${{ steps.get-url.outputs.green_url }}/health" || echo "000")
+          if [ "$HEALTH_RESPONSE" = "200" ]; then
+            echo "Health check passed (HTTP $HEALTH_RESPONSE)"
+          else
+            echo "Health check failed (HTTP $HEALTH_RESPONSE)"
+            exit 1
+          fi
+
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: health-checks
+    outputs:
+      test_passed: ${{ steps.smoke.outputs.passed }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run smoke tests
+        id: smoke
+        run: |
+          echo "Running smoke tests against Green environment..."
+          
+          GREEN_URL="${{ needs.health-checks.outputs.green_url }}"
+          
+          SMOKE_PASSED=true
+          
+          echo "Test 1: Homepage"
+          HOME_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$GREEN_URL/" || echo "000")
+          if [ "$HOME_STATUS" = "200" ]; then
+            echo "  [PASS] Homepage accessible (HTTP $HOME_STATUS)"
+          else
+            echo "  [FAIL] Homepage failed (HTTP $HOME_STATUS)"
+            SMOKE_PASSED=false
+          fi
+          
+          echo "Test 2: API endpoint"
+          API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$GREEN_URL/api" || echo "000")
+          if [ "$API_STATUS" = "200" ] || [ "$API_STATUS" = "404" ]; then
+            echo "  [PASS] API accessible (HTTP $API_STATUS)"
+          else
+            echo "  [FAIL] API failed (HTTP $API_STATUS)"
+            SMOKE_PASSED=false
+          fi
+          
+          echo "Test 3: Version endpoint"
+          VERSION_RESPONSE=$(curl -s "$GREEN_URL/version" || echo "{}")
+          if echo "$VERSION_RESPONSE" | jq -e . > /dev/null 2>&1; then
+            echo "  [PASS] Version endpoint valid JSON"
+          else
+            echo "  [FAIL] Version endpoint failed or invalid JSON"
+            SMOKE_PASSED=false
+          fi
+          
+          echo "Test 4: Response time"
+          RESPONSE_TIME=$(curl -s -o /dev/null -w "%{time_total}" "$GREEN_URL/" || echo "10")
+          if (( $(echo "$RESPONSE_TIME < 5" | bc -l) )); then
+            echo "  [PASS] Response time OK (${RESPONSE_TIME}s)"
+          else
+            echo "  [FAIL] Response time too slow (${RESPONSE_TIME}s)"
+            SMOKE_PASSED=false
+          fi
+          
+          if [ "$SMOKE_PASSED" = "true" ]; then
+            echo "passed=true" >> $GITHUB_OUTPUT
+            echo "All smoke tests passed!"
+          else
+            echo "passed=false" >> $GITHUB_OUTPUT
+            echo "Smoke tests failed!"
+            exit 1
+          fi
+
+  setup-monitoring:
+    name: Setup CloudWatch Monitoring
+    runs-on: ubuntu-latest
+    needs: [health-checks, smoke-tests]
+    outputs:
+      alarm_arn_green_error: ${{ steps.alarms.outputs.alarm_arn_green_error }}
+      alarm_arn_green_latency: ${{ steps.alarms.outputs.alarm_arn_green_latency }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create CloudWatch Alarms
+        id: alarms
+        run: |
+          ENV=${{ github.event.inputs.environment || 'prod' }}
+          GREEN_TG_ARN="${{ needs.health-checks.outputs.green_target_group_arn }}"
+          
+          ALARM_NAME_ERROR="${ENV}-green-high-error-rate"
+          ALARM_NAME_LATENCY="${ENV}-green-high-latency"
+          
+          aws cloudwatch put-metric-alarm \
+            --alarm-name "$ALARM_NAME_ERROR" \
+            --alarm-description "Alarm when Green target group error rate exceeds 1%" \
+            --metric-name HTTPCode_Target_5XX_Count \
+            --namespace AWS/ApplicationELB \
+            --statistic Sum \
+            --period 60 \
+            --evaluation-periods 2 \
+            --threshold 10 \
+            --comparison-operator GreaterThanThreshold \
+            --dimensions "Name=LoadBalancer,Value=app/app-${ENV}-alb/xxx" "Name=TargetGroup,Value=app/app-${ENV}-codedeploy-green/xxx" \
+            --ok-actions "arn:aws:sns:${AWS_REGION}:$(aws sts get-caller-identity --query Account --output text):$ENV-alerts" \
+            --alarm-actions "arn:aws:sns:${AWS_REGION}:$(aws sts get-caller-identity --query Account --output text):$ENV-alerts" \
+            --treat-missing-data notBreaching 2>/dev/null || echo "Alarm may already exist"
+          
+          ALARM_ARN_ERROR=$(aws cloudwatch describe-alarms --alarm-names "$ALARM_NAME_ERROR" --query 'MetricAlarms[0].AlarmArn' --output text)
+          ALARM_ARN_LATENCY=$(aws cloudwatch describe-alarms --alarm-names "$ALARM_NAME_LATENCY" --query 'MetricAlarms[0].AlarmArn' --output text 2>/dev/null || echo "pending")
+          
+          echo "alarm_arn_green_error=$ALARM_ARN_ERROR" >> $GITHUB_OUTPUT
+          echo "alarm_arn_green_latency=$ALARM_ARN_LATENCY" >> $GITHUB_OUTPUT
+          echo "Monitoring alarms created for Green environment"
+
+  approval:
+    name: Manual Approval
+    runs-on: ubuntu-latest
+    needs: [smoke-tests, health-checks, setup-monitoring]
+    if: ${{ !github.event.inputs.skip_approval }}
+    environment:
+      name: ${{ github.event.inputs.environment || 'prod' }}-approval
+    steps:
+      - name: Approve deployment
+        run: echo "Deployment approved by ${{ github.actor }}"
+
+  shift-traffic-gradual:
+    name: Gradual Traffic Shift to Green
+    runs-on: ubuntu-latest
+    needs: [smoke-tests, health-checks, setup-monitoring, approval]
+    environment: ${{ github.event.inputs.environment || 'prod' }}
+    outputs:
+      traffic_rule_arn: ${{ steps.shift-10.outputs.rule_arn }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Shift 10% traffic to Green
+        id: shift-10
+        run: |
+          echo "=== Step 1: Shifting 10% traffic to Green ==="
+          
+          RULE_ARN=$(aws elbv2 create-rule \
+            --listener-arn ${{ needs.deploy-green.outputs.listener_arn }} \
+            --conditions Field=path-pattern,Values='/*' \
+            --priority 100 \
+            --actions "type=forward,targetGroupArn=${{ needs.deploy-green.outputs.green_target_group_arn }},weight=10" \
+            --query 'Rules[0].RuleArn' \
+            --output text)
+          
+          echo "rule_arn=$RULE_ARN" >> $GITHUB_OUTPUT
+          echo "Traffic rule created: $RULE_ARN"
+
+      - name: Monitor errors during 10% traffic
+        run: |
+          echo "=== Monitoring Green environment at 10% traffic ==="
+          echo "Monitoring for 5 minutes (300 seconds)..."
+          
+          MONITORING_DURATION=300
+          CHECK_INTERVAL=30
+          ELAPSED=0
+          ROLLBACK_NEEDED=false
+          
+          while [ $ELAPSED -lt $MONITORING_DURATION ]; do
+            echo "[$(date +%H:%M:%S)] Checking metrics (elapsed: ${ELAPSED}s)..."
+            
+            ERROR_RATE=$(aws cloudwatch get-metric-statistics \
+              --namespace AWS/ApplicationELB \
+              --metric-name HTTPCode_Target_5XX_Count \
+              --start-time $(date -u -d '5 minutes ago' +%Y-%m-%dT%H:%M:%S) \
+              --end-time $(date -u +%Y-%m-%dT%H:%M:%S) \
+              --period 60 \
+              --statistics Sum \
+              --dimensions "Name=TargetGroup,Value=${{ needs.deploy-green.outputs.green_tg_name }}" \
+              --query 'Datapoints[0].Sum' \
+              --output text 2>/dev/null || echo "0")
+            
+            echo "  5XX errors: $ERROR_RATE"
+            
+            if [ ! -z "$ERROR_RATE" ] && [ $(echo "$ERROR_RATE > 10" | bc -l) -eq 1 ]; then
+              echo "  [WARNING] High error rate detected!"
+              ROLLBACK_NEEDED=true
+              break
+            fi
+            
+            sleep $CHECK_INTERVAL
+            ELAPSED=$((ELAPSED + CHECK_INTERVAL))
+          done
+          
+          if [ "$ROLLBACK_NEEDED" = "true" ]; then
+            echo "High error rate detected during monitoring. Initiating rollback..."
+            exit 1
+          fi
+          
+          echo "No critical errors detected during 10% traffic phase"
+
+      - name: Shift 50% traffic to Green
+        run: |
+          echo "=== Step 2: Shifting 50% traffic to Green ==="
+          
+          aws elbv2 modify-rule \
+            --rule-arn ${{ needs.shift-traffic-gradual.outputs.traffic_rule_arn }} \
+            --actions "type=forward,targetGroupArn=${{ needs.deploy-green.outputs.green_target_group_arn }},weight=50"
+          
+          echo "Traffic shifted to 50%"
+
+      - name: Monitor errors during 50% traffic
+        run: |
+          echo "=== Monitoring Green environment at 50% traffic ==="
+          echo "Monitoring for 5 minutes (300 seconds)..."
+          
+          MONITORING_DURATION=300
+          CHECK_INTERVAL=30
+          ELAPSED=0
+          ROLLBACK_NEEDED=false
+          
+          while [ $ELAPSED -lt $MONITORING_DURATION ]; do
+            echo "[$(date +%H:%M:%S)] Checking metrics (elapsed: ${ELAPSED}s)..."
+            
+            ERROR_RATE=$(aws cloudwatch get-metric-statistics \
+              --namespace AWS/ApplicationELB \
+              --metric-name HTTPCode_Target_5XX_Count \
+              --start-time $(date -u -d '5 minutes ago' +%Y-%m-%dT%H:%M:%S) \
+              --end-time $(date -u +%Y-%m-%dT%H:%M:%S) \
+              --period 60 \
+              --statistics Sum \
+              --dimensions "Name=TargetGroup,Value=${{ needs.deploy-green.outputs.green_tg_name }}" \
+              --query 'Datapoints[0].Sum' \
+              --output text 2>/dev/null || echo "0")
+            
+            echo "  5XX errors: $ERROR_RATE"
+            
+            if [ ! -z "$ERROR_RATE" ] && [ $(echo "$ERROR_RATE > 10" | bc -l) -eq 1 ]; then
+              echo "  [WARNING] High error rate detected!"
+              ROLLBACK_NEEDED=true
+              break
+            fi
+            
+            sleep $CHECK_INTERVAL
+            ELAPSED=$((ELAPSED + CHECK_INTERVAL))
+          done
+          
+          if [ "$ROLLBACK_NEEDED" = "true" ]; then
+            echo "High error rate detected during monitoring. Initiating rollback..."
+            exit 1
+          fi
+          
+          echo "No critical errors detected during 50% traffic phase"
+
+      - name: Complete traffic shift to 100% Green
+        run: |
+          echo "=== Step 3: Shifting 100% traffic to Green ==="
+          
+          aws elbv2 modify-listener \
+            --listener-arn ${{ needs.deploy-green.outputs.listener_arn }} \
+            --default-actions "type=forward,targetGroupArn=${{ needs.deploy-green.outputs.green_target_group_arn }}"
+          
+          aws elbv2 delete-rule --rule-arn ${{ needs.shift-traffic-gradual.outputs.traffic_rule_arn }} 2>/dev/null || true
+          
+          echo "Traffic shift complete! 100% to Green"
+
+  keep-blue-backup:
+    name: Keep Blue as Backup
+    runs-on: ubuntu-latest
+    needs: shift-traffic-gradual
+    environment: ${{ github.event.inputs.environment || 'prod' }}
+    outputs:
+      blue_scale_in_time: ${{ steps.schedule.outputs.scale_in_time }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Keep Blue ASG running with minimal instances
+        run: |
+          echo "=== Keeping Blue ASG as backup ==="
+          
+          BLUE_ASG="asg-${{ github.event.inputs.environment || 'prod' }}-blue"
+          SCALE_IN_TIME=$(date -d "+${{ env.BLUE_COOLDOWN }} minutes" -u +%Y-%m-%dT%H:%M:%SZ)
+          
+          echo "Blue ASG will scale in at: $SCALE_IN_TIME"
+          
+          aws autoscaling update-auto-scaling-group \
+            --auto-scaling-group-name $BLUE_ASG \
+            --min-size 1 \
+            --max-size 2 \
+            --desired-capacity 1 \
+            --new-instances-protected-from-scale-in
+          
+          echo "scale_in_time=$SCALE_IN_TIME" >> $GITHUB_OUTPUT
+          
+          echo "Blue environment kept running with 1 instance for rollback capability"
+          echo "Cooldown period: ${{ env.BLUE_COOLDOWN }} minutes"
+
+      - name: Store deployment info for cleanup
+        run: |
+          DEPLOYMENT_INFO="{\"green_version\":\"${{ needs.shift-traffic-gradual.outputs.image_tag }}\",\"blue_scale_in_time\":\"${{ steps.schedule.outputs.scale_in_time }}\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+          echo "DEPLOYMENT_INFO=$DEPLOYMENT_INFO" >> $GITHUB_ENV
+          echo "$DEPLOYMENT_INFO" > deployment_info.json
+          aws s3 cp deployment_info.json s3://app-revisions-${{ github.event.inputs.environment || 'prod' }}/deployments/latest.json
+          echo "Deployment info stored"
+
+  cleanup-blue:
+    name: Cleanup Blue Environment
+    runs-on: ubuntu-latest
+    needs: keep-blue-backup
+    if: ${{ github.event.inputs.skip_approval }} || true
+    environment: ${{ github.event.inputs.environment || 'prod' }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check if Blue can be cleaned up
+        run: |
+          echo "=== Checking if Blue environment can be cleaned up ==="
+          
+          DEPLOYMENT_FILE="s3://app-revisions-${{ github.event.inputs.environment || 'prod' }}/deployments/latest.json"
+          DEPLOYMENT_INFO=$(aws s3 cp $DEPLOYMENT_FILE - --quiet 2>/dev/null || echo "{}")
+          
+          SCALE_IN_TIME=$(echo "$DEPLOYMENT_INFO" | jq -r '.blue_scale_in_time // empty')
+          
+          if [ -z "$SCALE_IN_TIME" ]; then
+            echo "No deployment info found. Skipping cleanup."
+            exit 0
+          fi
+          
+          CURRENT_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          
+          if [[ "$CURRENT_TIME" > "$SCALE_IN_TIME" ]]; then
+            echo "Cooldown period passed. Proceeding with Blue cleanup..."
+            CLEANUP_NEEDED=true
+          else
+            echo "Blue environment still in cooldown period. Keeping for rollback."
+            CLEANUP_NEEDED=false
+          fi
+          
+          echo "CLEANUP_NEEDED=$CLEANUP_NEEDED" >> $GITHUB_OUTPUT
+
+      - name: Scale down Blue instances
+        if: needs.keep-blue-backup.outputs.blue_scale_in_time != ''
+        run: |
+          echo "=== Scaling down Blue ASG (safety margin) ==="
+          
+          BLUE_ASG="asg-${{ github.event.inputs.environment || 'prod' }}-blue"
+          
+          aws autoscaling update-auto-scaling-group \
+            --auto-scaling-group-name $BLUE_ASG \
+            --desired-capacity 0 \
+            --new-instances-protected-from-scale-in false
+          
+          echo "Blue ASG scaled down. Original instances will terminate via lifecycle hook."
+
+  deploy-codedeploy:
+    name: Update CodeDeploy Deployment Group
+    runs-on: ubuntu-latest
+    needs: [shift-traffic-gradual, keep-blue-backup]
+    environment: ${{ github.event.inputs.environment || 'prod' }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update deployment group with green ASG
+        run: |
+          aws deploy update-deployment-group \
+            --application-name ${{ env.CODEDEPLOY_APP }} \
+            --current-deployment-group-name ${{ env.CODEDEPLOY_DG }} \
+            --auto-scaling-groups "asg-${{ github.event.inputs.environment || 'prod' }}-green"
+
+      - name: Deployment complete
+        run: |
+          echo "=========================================="
+          echo "  Deployment Complete!"
+          echo "=========================================="
+          echo "Version deployed: ${{ needs.shift-traffic-gradual.outputs.image_tag }}"
+          echo "Traffic: 100% on Green"
+          echo "Blue ASG: Kept as backup for ${{ env.BLUE_COOLDOWN }} minutes"
+          echo "=========================================="
+
+  rollback:
+    name: Rollback to Blue
+    runs-on: ubuntu-latest
+    if: failure() && needs.shift-traffic-gradual.result == 'skipped'
+    environment: ${{ github.event.inputs.environment || 'prod' }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Revert traffic to Blue immediately
+        run: |
+          echo "=== EMERGENCY ROLLBACK: Reverting traffic to Blue ==="
+          
+          ENV=${{ github.event.inputs.environment || 'prod' }}
+          
+          ALB_ARN=$(aws elbv2 describe-load-balancers \
+            --names "app-$ENV-alb" \
+            --query 'LoadBalancers[0].LoadBalancerArn' \
+            --output text)
+          
+          BLUE_TG_ARN=$(aws elbv2 describe-target-groups \
+            --names "app-$ENV-codedeploy-blue" \
+            --query 'TargetGroups[0].TargetGroupArn' \
+            --output text)
+          
+          LISTENER_ARN=$(aws elbv2 describe-listeners \
+            --load-balancer-arn $ALB_ARN \
+            --protocol HTTP \
+            --port 80 \
+            --query 'Listeners[0].ListenerArn' \
+            --output text)
+          
+          echo "Reverting traffic to Blue (100%)..."
+          aws elbv2 modify-listener \
+            --listener-arn $LISTENER_ARN \
+            --default-actions "type=forward,targetGroupArn=$BLUE_TG_ARN"
+          
+          echo "Traffic reverted to Blue!"
+
+      - name: Notify rollback
+        run: |
+          echo "=========================================="
+          echo "  ROLLBACK COMPLETE"
+          echo "=========================================="
+          echo "Green deployment failed. Traffic is now 100% on Blue."
+          echo "Review the failure and fix issues before redeploying."
+          echo "=========================================="

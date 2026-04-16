@@ -1,0 +1,16 @@
+# Example: Attaching EC2 instances to target groups
+# Add these resources to main.tf when you have actual instances
+
+# Blue instance target group attachment
+# resource "aws_lb_target_group_attachment" "blue" {
+#   target_group_arn = aws_lb_target_group.blue.arn
+#   target_id        = "i-xxxxxxxxxxxxx"  # Your EC2 instance ID
+#   port             = 80
+# }
+
+# Green instance target group attachment
+# resource "aws_lb_target_group_attachment" "green" {
+#   target_group_arn = aws_lb_target_group.green.arn
+#   target_id        = "i-yyyyyyyyyyyyy"  # Your EC2 instance ID
+#   port             = 80
+# }

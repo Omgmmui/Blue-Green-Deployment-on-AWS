@@ -1,0 +1,28 @@
+environment = "prod"
+region      = "us-east-1"
+
+vpc_id = "vpc-xxxxxxxx"
+
+subnet_ids = [
+  "subnet-xxxxxxxx",
+  "subnet-yyyyyyyy"
+]
+
+security_groups = ["sg-xxxxxxxx"]
+
+blue_instance_port  = 80
+green_instance_port = 80
+
+health_check_path     = "/"
+health_check_interval = 30
+
+ami_id       = "ami-xxxxxxxxxxx"
+instance_type = "t3.micro"
+min_size     = 1
+max_size     = 4
+desired_capacity = 1
+
+blue_instance_id  = "i-xxxxxxxxxxxxx"
+green_instance_id = "i-yyyyyyyyyyyyy"
+
+alert_email = "alerts@example.com"
